@@ -1,0 +1,15 @@
+# Données brutes et sorties locales du rapport
+/2024-comptage-velo-donnees-compteurs.csv
+/2024-comptage-velo-donnees-compteurs.zip
+/profils_compteurs_2024.csv
+/resultats/
+/Rapport_Classification_ParisBike.html
+/Rapport_Classification_ParisBike.docx
+/Rapport_Classification_ParisBike.pdf
+/Rapport_Classification_ParisBike_files/
+
+# Fichiers temporaires R
+.Rhistory
+.RData
+.Ruserdata
+.Rproj.user/

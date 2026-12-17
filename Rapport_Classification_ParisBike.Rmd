@@ -1,0 +1,1557 @@
+---
+title: "Classification des profils de fréquentation des compteurs cyclables parisiens"
+author: "Soulaimane ED-DAHMANI"
+output:
+  word_document:
+    toc: true
+    toc_depth: '2'
+  pdf_document:
+    toc: true
+    toc_depth: '2'
+  html_document:
+    toc: true
+    toc_depth: 2
+---
+
+
+
+
+
+# Important : accès aux données
+
+**Le fichier de données brutes utilisé pour cette étude représente
+environ 1,6 Go une fois décompressé. En raison de sa taille, il n'a
+pas pu être joint au dépôt du rapport.**
+
+**Les données sont disponibles sur le portail Paris Data :**
+
+[Accéder aux données historiques des compteurs cyclables](https://opendata.paris.fr/explore/dataset/comptage-velo-historique-donnees-compteurs/information/)
+
+**Dans la rubrique « Pièces jointes », télécharger l'archive
+`2024-comptage-velo-donnees-compteurs.zip`, puis la décompresser.
+Pour réexécuter l'ensemble du rapport sans modifier les chemins du
+code, placer le fichier CSV dans le même dossier que ce document
+R Markdown et vérifier qu'il porte le nom
+`2024-comptage-velo-donnees-compteurs.csv`. Le renommer si nécessaire.**
+
+**Le fichier préparé `profils_compteurs_2024.csv`, contenant les
+159 compteurs et les 48 proportions utilisées pour la classification,
+est fourni avec le rapport.**
+
+# 1. Introduction
+
+## Contexte et problématique
+
+Les données de comptage cyclable permettent d'étudier les variations
+de la fréquentation selon les lieux et les moments de la journée.
+
+L'objectif de cette étude est d'identifier des groupes de compteurs
+parisiens présentant des profils horaires de fréquentation similaires,
+en distinguant les jours de semaine et les jours de week-end.
+
+La problématique étudiée est la suivante : peut-on mettre en évidence
+différents profils de fréquentation parmi les compteurs cyclables parisiens ?
+
+
+# 2. Présentation des données
+
+## 2.1. Source et structure
+
+L'étude utilise les données de comptage cyclable à Paris pour l'année 2024.
+Avant l'analyse, nous examinons la structure du fichier et les variables
+disponibles.
+
+```{r noms-colonnes}
+premiere_ligne <- readLines(
+  "2024-comptage-velo-donnees-compteurs.csv",
+  n = 1,
+  encoding = "UTF-8"
+)
+
+premiere_ligne
+```
+Le fichier comporte des informations sur les compteurs et les sites
+de comptage, les comptages horaires, les dates de mesure ainsi que
+les coordonnées géographiques. Les variables utiles à l'étude seront
+sélectionnées après vérification de leur contenu.
+
+## 2.2. Importation des données
+
+
+```{r import-donnees}
+donnees <- data.table::fread(
+  "2024-comptage-velo-donnees-compteurs.csv",
+  sep = ";",
+  encoding = "UTF-8",
+  select = c(
+    "Identifiant du compteur",
+    "Nom du compteur",
+    "Identifiant du site de comptage",
+    "Nom du site de comptage",
+    "Comptage horaire",
+    "Date et heure de comptage"
+  )
+)
+
+dim(donnees)
+```
+Le fichier importé contient 1 505 640 enregistrements et 6 variables.
+Ces observations correspondent aux données brutes ; leur structure
+et leur qualité seront examinées avant la classification.
+
+
+## 2.3. Structure des données importées
+
+Nous examinons le type des variables et un aperçu des premières
+observations afin de préparer les contrôles de qualité.
+
+```{r structure-donnees}
+str(donnees)
+head(donnees, 3)
+```
+Les données importées comportent six variables. Les noms et identifiants
+des compteurs permettent de distinguer les unités de comptage, tandis que
+le comptage horaire est une variable numérique. La date de mesure est
+reconnue par R comme une date-heure ; son fuseau horaire sera vérifié avant
+l'analyse des profils horaires.
+
+
+
+## 2.4. Valeurs manquantes
+
+Nous examinons le nombre de valeurs manquantes par variable avant
+de définir les éventuelles étapes de nettoyage.
+
+```{r valeurs-manquantes}
+colSums(is.na(donnees))
+```
+Le premier contrôle met en évidence 8 783 valeurs manquantes (`NA`)
+dans la variable « Identifiant du site de comptage ». Les autres variables
+ne présentent pas de valeur `NA` selon ce contrôle. Un examen complémentaire
+des champs textuels vides est nécessaire.
+
+### 2.4.1. Vérification des noms de compteurs vides
+Nous vérifions également si certains noms de compteurs sont vides
+ou ne contiennent que des espaces.
+
+```{r noms-vides}
+sum(
+  !is.na(donnees[["Nom du compteur"]]) &
+    trimws(donnees[["Nom du compteur"]]) == ""
+)
+```
+Le contrôle complémentaire révèle 8 783 noms de compteurs vides ou
+constitués uniquement d'espaces. Ces valeurs n'étaient pas détectées
+comme `NA` lors du premier contrôle. Une vérification supplémentaire
+permettra de déterminer si elles concernent les mêmes observations que
+les identifiants de site manquants.
+
+
+### 2.4.2. Comparaison des valeurs manquantes
+Nous vérifions si les observations dont le nom du compteur est vide
+correspondent à celles dont l'identifiant du site de comptage est manquant.
+
+```{r comparaison-valeurs-manquantes}
+table(
+  nom_compteur_vide = trimws(donnees[["Nom du compteur"]]) == "",
+  identifiant_site_manquant = is.na(donnees[["Identifiant du site de comptage"]])
+)
+```
+Les 8 783 observations dont le nom du compteur est vide correspondent
+exactement aux observations dont l'identifiant du site de comptage est
+manquant. Elles représentent environ 0,58 % des enregistrements importés.
+Nous examinons leur identifiant de compteur avant de décider de leur
+traitement.
+
+### 2.4.3. Examen des compteurs sans nom
+
+Nous examinons les identifiants associés aux observations dont le nom
+du compteur est vide.
+
+```{r identifiants-sans-nom}
+sans_nom <- donnees[trimws(`Nom du compteur`) == ""]
+
+head(sans_nom[, .(
+  `Identifiant du compteur`,
+  `Nom du compteur`,
+  `Identifiant du site de comptage`
+)], 10)
+
+unique(sans_nom[["Identifiant du compteur"]])
+```
+L'examen des observations sans nom montre que leur identifiant de compteur
+est également vide. En l'absence d'un identifiant permettant de les attribuer
+à un compteur, ces observations sont exclues de la table utilisée pour
+l'analyse. Les données brutes sont conservées.
+
+
+### 2.4.4. Exclusion des observations sans compteur identifié
+
+```{r exclusion-sans-compteur}
+donnees_identifiees <- donnees[
+  !is.na(`Nom du compteur`) & trimws(`Nom du compteur`) != ""
+]
+
+dim(donnees_identifiees)
+```
+Après exclusion des 8 783 observations sans nom de compteur,
+la table contient 1 496 857 enregistrements et 6 variables.
+La table brute reste conservée pour permettre la vérification
+des traitements réalisés.
+
+
+## 2.5. Examen des dates de comptage
+
+Nous examinons la période couverte et le fuseau horaire associé aux
+dates importées avant de construire les profils temporels.
+
+```{r examen-dates}
+range(donnees_identifiees[["Date et heure de comptage"]], na.rm = TRUE)
+
+attr(
+  donnees_identifiees[["Date et heure de comptage"]],
+  "tzone"
+)
+```
+Les dates importées sont enregistrées en UTC. Les bornes observées
+correspondent au début et à la fin de l'année 2024 en heure de Paris.
+Le fuseau Europe/Paris sera utilisé pour extraire les heures et les
+jours locaux, en tenant compte des changements d'heure.
+
+
+
+### 2.5.1. Vérification en heure locale
+
+```{r dates-paris}
+bornes_utc <- range(
+  donnees_identifiees[["Date et heure de comptage"]],
+  na.rm = TRUE
+)
+
+format(bornes_utc, tz = "Europe/Paris", usetz = TRUE)
+```
+Exprimées dans le fuseau Europe/Paris, les bornes observées vont du
+1er janvier 2024 à 00 h au 31 décembre 2024 à 23 h. La présence de
+ces bornes ne garantit pas une couverture complète entre les deux dates ;
+celle-ci sera examinée par compteur.
+
+
+
+## 2.6. Vérification des observations répétées
+
+Nous recherchons les couples identifiant de compteur–date-heure
+présents plusieurs fois dans les données.
+
+```{r observations-repetees}
+repetitions <- donnees_identifiees[
+  ,
+  .N,
+  by = .(`Identifiant du compteur`, `Date et heure de comptage`)
+][N > 1]
+
+nrow(repetitions)
+```
+Aucun couple identifiant de compteur–date-heure répété n'a été détecté
+dans les observations conservées.
+
+
+
+Nous vérifions également si un même nom de compteur est associé à
+plusieurs identifiants au même instant.
+
+```{r repetitions-par-nom}
+repetitions_nom <- donnees_identifiees[
+  ,
+  .(
+    nombre_lignes = .N,
+    nombre_identifiants = data.table::uniqueN(`Identifiant du compteur`)
+  ),
+  by = .(`Nom du compteur`, `Date et heure de comptage`)
+][nombre_lignes > 1]
+
+nrow(repetitions_nom)
+head(repetitions_nom, 3)
+```
+Dans cette étude, chaque identifiant de compteur est traité comme une
+unité distincte, même lorsque plusieurs identifiants partagent un même
+nom. Les comptages correspondants ne sont pas additionnés, car les
+informations examinées ne permettent pas de déterminer si leurs mesures
+sont complémentaires.
+
+
+
+```{r resume-repetitions}
+table(
+  lignes = repetitions_nom$nombre_lignes,
+  identifiants = repetitions_nom$nombre_identifiants
+)
+```
+L'analyse met en évidence 437 826 couples nom de compteur–date-heure
+comportant chacun deux observations associées à deux identifiants
+distincts. Ces observations ne peuvent donc pas être supprimées
+automatiquement comme des doublons.
+
+
+```{r exemple-identifiants}
+exemple <- repetitions_nom[1]
+
+donnees_identifiees[
+  `Nom du compteur` == exemple[["Nom du compteur"]] &
+    `Date et heure de comptage` == exemple[["Date et heure de comptage"]],
+  .(
+    `Nom du compteur`,
+    `Identifiant du compteur`,
+    `Date et heure de comptage`,
+    `Comptage horaire`
+  )
+]
+```
+Un exemple de couple nom–date-heure répété présente deux identifiants
+distincts, associés à des comptages de 0 et 23. La présence de deux
+identifiants ne suffit pas à déterminer si leurs mesures sont
+complémentaires ; le choix d'une éventuelle agrégation doit être justifié.
+
+
+## 2.7. Couverture temporelle des compteurs
+
+Nous examinons le nombre d'heures observées pour chaque identifiant
+de compteur durant la période étudiée.
+
+```{r couverture-compteurs}
+couverture <- donnees_identifiees[
+  ,
+  .(
+    heures_observees = data.table::uniqueN(`Date et heure de comptage`)
+  ),
+  by = .(`Identifiant du compteur`, `Nom du compteur`)
+]
+
+summary(couverture$heures_observees)
+```
+Le nombre d'heures observées par couple identifiant–nom varie de
+4 856 à 8 783, pour une médiane de 8 783 heures. La couverture
+n'est donc pas identique pour tous les compteurs. Le maximum est
+inférieur d'une heure aux 8 784 heures de l'année 2024.
+
+
+
+### 2.7.1. Vérification des heures absentes
+
+Nous comparons les instants observés dans les données conservées
+à l'ensemble des heures attendues en 2024.
+
+```{r heures-absentes}
+heures_attendues <- seq(
+  from = as.POSIXct("2023-12-31 23:00:00", tz = "UTC"),
+  to = as.POSIXct("2024-12-31 22:00:00", tz = "UTC"),
+  by = "hour"
+)
+
+heures_observees <- donnees_identifiees[["Date et heure de comptage"]]
+
+heures_absentes <- heures_attendues[
+  !heures_attendues %in% heures_observees
+]
+
+length(heures_absentes)
+format(heures_absentes, tz = "Europe/Paris", usetz = TRUE)
+```
+Un instant est absent de l'ensemble des observations conservées :
+le 27 octobre 2024 à 02 h 00 CET, lors du passage à l'heure d'hiver.
+Cette absence commune explique que le maximum observé soit de
+8 783 heures, contre 8 784 heures attendues pour l'année.
+
+
+
+### 2.7.2. Vérification des noms associés aux identifiants
+
+Nous vérifions si certains identifiants de compteur sont associés à
+plusieurs noms dans les données conservées.
+
+```{r noms-par-identifiant}
+noms_par_id <- donnees_identifiees[
+  ,
+  .(nombre_noms = data.table::uniqueN(`Nom du compteur`)),
+  by = .(`Identifiant du compteur`)
+]
+
+table(noms_par_id$nombre_noms)
+```
+Les données conservées contiennent 178 identifiants de compteur.
+Chacun est associé à un seul nom au cours de la période étudiée.
+La couverture calculée par couple identifiant–nom correspond donc
+ici à une couverture par identifiant.
+
+
+### 2.7.3. Répartition de la couverture
+
+Nous examinons le nombre de compteurs qui atteignent plusieurs seuils
+de couverture sur l'année 2024.
+
+```{r seuils-couverture}
+seuils <- c(0.80, 0.90, 0.95)
+
+data.frame(
+  seuil = seuils,
+  nombre_compteurs = sapply(
+    seuils,
+    function(x) sum(couverture$heures_observees / 8784 >= x)
+  )
+)
+```
+Parmi les 178 identifiants de compteur, 162 présentent une couverture
+annuelle d'au moins 80 %, 160 d'au moins 90 % et 159 d'au moins 95 %.
+Un seuil de 90 % est retenu pour la suite : il conserve 160 compteurs
+disposant d'observations sur la majeure partie de l'année. La couverture
+temporelle ne garantit cependant pas à elle seule la qualité des mesures.
+
+```{r compteurs-retenus}
+compteurs_retenus <- couverture[
+  heures_observees / 8784 >= 0.90
+]
+
+nrow(compteurs_retenus)
+```
+
+
+## 2.8. Analyse des comptages nuls
+
+La présence d'une observation ne garantit pas que le comptage soit
+informatif. Nous examinons la proportion de comptages nuls pour les
+compteurs retenus selon le critère de couverture.
+
+```{r comptages-nuls}
+activite <- donnees_identifiees[
+  `Identifiant du compteur` %in% compteurs_retenus[["Identifiant du compteur"]],
+  .(
+    nombre_observations = .N,
+    proportion_zeros = mean(`Comptage horaire` == 0, na.rm = TRUE),
+    comptage_moyen = mean(`Comptage horaire`, na.rm = TRUE)
+  ),
+  by = .(`Identifiant du compteur`, `Nom du compteur`)
+]
+
+summary(activite$proportion_zeros)
+```
+La proportion médiane de comptages nuls est de 3,30 % parmi les
+compteurs retenus. Le maximum atteint 97,53 %, ce qui justifie un
+examen des compteurs présentant les proportions de zéros les plus élevées.
+
+
+Les compteurs présentant les proportions de zéros les plus élevées
+sont examinés ci-dessous.
+```{r compteurs-plus-de-zeros}
+head(
+  activite[order(-proportion_zeros)],
+  5
+)
+```
+Les cinq compteurs présentant les proportions de zéros les plus
+élevées disposent chacun de 8 686 à 8 783 observations. Leurs
+proportions de comptages nuls varient de 53,59 % à 97,53 %.
+
+Le premier compteur présente 97,53 % de valeurs nulles et un comptage
+moyen d'environ 1,04 vélo par heure observée. Ces résultats indiquent
+un profil particulier à examiner. La cause ne peut toutefois pas être
+déterminée à partir de ces seules statistiques : elle peut notamment
+être liée à une faible fréquentation ou à une période d'inactivité.
+
+
+### 2.8.1. Évolution des comptages nuls par mois
+
+Nous examinons la répartition mensuelle des comptages nuls pour
+l'identifiant présentant la proportion de zéros la plus élevée.
+
+```{r zeros-par-mois}
+id_plus_zeros <- activite[which.max(proportion_zeros),
+                          `Identifiant du compteur`]
+
+compteur_examine <- donnees_identifiees[
+  `Identifiant du compteur` == id_plus_zeros
+]
+
+invisible(compteur_examine[, mois := format(
+  `Date et heure de comptage`,
+  format = "%Y-%m",
+  tz = "Europe/Paris"
+)])
+
+zeros_mensuels <- compteur_examine[
+  ,
+  .(
+    observations = .N,
+    proportion_zeros = mean(`Comptage horaire` == 0, na.rm = TRUE),
+    comptage_moyen = mean(`Comptage horaire`, na.rm = TRUE)
+  ),
+  by = mois
+][order(mois)]
+
+zeros_mensuels
+```
+Pour le compteur « 106 avenue Denfert Rochereau NE-SO », la proportion
+de comptages nuls passe de 71,37 % en janvier à 99,43 % en février.
+De mars à décembre, toutes les observations disponibles sont nulles.
+Cette longue période sans passage enregistré suggère une possible
+inactivité, sans permettre d'en déterminer la cause.
+
+
+
+### 2.8.2. Repérage des mois entièrement nuls
+
+Nous recherchons, parmi les compteurs retenus, les mois comptant au
+moins 600 observations valides dont toutes les valeurs sont nulles.
+
+```{r mois-entierement-nuls}
+activite_mensuelle <- donnees_identifiees[
+  `Identifiant du compteur` %in% compteurs_retenus[["Identifiant du compteur"]],
+  .(
+    observations_valides = sum(!is.na(`Comptage horaire`)),
+    valeurs_non_nulles = sum(`Comptage horaire` != 0, na.rm = TRUE)
+  ),
+  by = .(
+    `Identifiant du compteur`,
+    mois = format(`Date et heure de comptage`, "%Y-%m", tz = "Europe/Paris")
+  )
+]
+
+mois_nuls <- activite_mensuelle[
+  observations_valides >= 600 & valeurs_non_nulles == 0
+]
+
+resume_mois_nuls <- mois_nuls[
+  ,
+  .(nombre_mois_nuls = .N),
+  by = .(`Identifiant du compteur`)
+][order(-nombre_mois_nuls)]
+
+nrow(resume_mois_nuls)
+head(resume_mois_nuls, 10)
+```
+Quatre compteurs présentent au moins un mois avec 600 observations
+valides ou plus, toutes nulles. Parmi eux, un compteur présente
+10 mois concernés, un autre 2 mois et deux compteurs présentent
+chacun 1 mois concerné. Ces périodes peuvent correspondre à une
+inactivité, sans que leur cause puisse être déterminée ici.
+
+
+
+### 2.8.3. Sélection pour l'analyse
+
+Pour l'analyse principale, nous excluons les compteurs présentant
+au moins six mois entièrement nuls selon le critère précédent.
+
+```{r selection-activite}
+ids_exclus <- resume_mois_nuls[
+  nombre_mois_nuls >= 6,
+  `Identifiant du compteur`
+]
+
+compteurs_analyse <- compteurs_retenus[
+  !(`Identifiant du compteur` %in% ids_exclus)
+]
+
+nrow(compteurs_analyse)
+```
+L'application du critère d'activité conduit à exclure un compteur
+parmi les 160 retenus après le contrôle de couverture. La sélection
+pour l'analyse comprend donc 159 compteurs.
+
+
+
+## 2.9. Répartition des observations selon le type de jour
+
+Nous vérifions le nombre d'observations disponibles en semaine et
+le week-end pour les compteurs sélectionnés.
+
+```{r observations-type-jour}
+donnees_selectionnees <- donnees_identifiees[
+  `Identifiant du compteur` %in%
+    compteurs_analyse[["Identifiant du compteur"]]
+]
+
+invisible(donnees_selectionnees[, jour_semaine := as.integer(format(
+  `Date et heure de comptage`,
+  format = "%u",
+  tz = "Europe/Paris"
+))])
+
+repartition_jours <- donnees_selectionnees[
+  ,
+  .(
+    semaine = sum(jour_semaine <= 5, na.rm = TRUE),
+    week_end = sum(jour_semaine >= 6, na.rm = TRUE)
+  ),
+  by = .(`Identifiant du compteur`)
+]
+
+summary(repartition_jours[, .(semaine, week_end)])
+```
+Pour les compteurs sélectionnés, le nombre d'observations varie de
+5 965 à 6 288 en semaine et de 2 376 à 2 495 le week-end. Tous disposent
+donc d'observations pour les deux types de jours. Une vérification
+par heure reste nécessaire avant la construction des profils.
+
+
+
+### 2.9.1. Disponibilité par heure et type de jour
+
+Nous vérifions le nombre de comptages valides disponibles pour chaque
+compteur, heure locale et type de jour.
+
+```{r disponibilite-horaire}
+disponibilite_horaire <- donnees_selectionnees[
+  ,
+  .(observations_valides = sum(!is.na(`Comptage horaire`))),
+  by = .(
+    `Identifiant du compteur`,
+    type_jour = ifelse(jour_semaine <= 5, "semaine", "week_end"),
+    heure = format(`Date et heure de comptage`, "%H", tz = "Europe/Paris")
+  )
+]
+
+cases_par_compteur <- disponibilite_horaire[
+  ,
+  .(nombre_cases = .N),
+  by = .(`Identifiant du compteur`)
+]
+
+summary(cases_par_compteur$nombre_cases)
+summary(disponibilite_horaire$observations_valides)
+```
+Les 159 compteurs sélectionnés disposent chacun des 48 combinaisons
+d'heure et de type de jour. Le nombre de comptages valides par
+combinaison varie de 96 à 262. Ces observations permettent de
+calculer les profils horaires moyens en semaine et le week-end.
+
+
+
+# 3. Construction des profils de fréquentation
+
+## 3.1. Moyennes horaires par type de jour
+
+Pour chaque compteur, nous calculons le comptage moyen à chaque heure
+locale, séparément pour les jours de semaine et les jours de week-end.
+
+```{r moyennes-horaires}
+moyennes_horaires <- donnees_selectionnees[
+  ,
+  .(comptage_moyen = mean(`Comptage horaire`, na.rm = TRUE)),
+  by = .(
+    `Identifiant du compteur`,
+    type_jour = ifelse(jour_semaine <= 5, "semaine", "week_end"),
+    heure = format(`Date et heure de comptage`, "%H", tz = "Europe/Paris")
+  )
+]
+
+nrow(moyennes_horaires)
+head(moyennes_horaires, 5)
+```
+Le tableau des moyennes horaires comprend 7 632 lignes, correspondant
+aux 48 combinaisons de type de jour et d'heure pour chacun des
+159 compteurs sélectionnés. Chaque valeur représente le comptage moyen
+observé pour une combinaison donnée.
+
+
+## 3.2. Vérification des totaux avant normalisation
+
+Pour chaque compteur, nous calculons la somme des 48 moyennes horaires.
+Elle doit être strictement positive afin de construire les proportions.
+
+```{r totaux-profils}
+totaux_profils <- moyennes_horaires[
+  ,
+  .(total_profil = sum(comptage_moyen)),
+  by = .(`Identifiant du compteur`)
+]
+
+summary(totaux_profils$total_profil)
+sum(!is.finite(totaux_profils$total_profil) |
+      totaux_profils$total_profil <= 0)
+```
+Les sommes des 48 moyennes horaires sont toutes finies et strictement
+positives. La normalisation des profils peut donc être réalisée pour
+les 159 compteurs sélectionnés.
+
+
+## 3.3. Normalisation des profils horaires
+
+Afin de comparer les profils de fréquentation indépendamment de leur
+volume global, nous divisons chaque moyenne horaire par la somme des
+48 moyennes du compteur. Cette normalisation conserve la différence
+relative entre une journée de semaine typique et une journée de
+week-end typique.
+
+```{r proportions-horaires}
+profils_long <- data.table::copy(moyennes_horaires)
+
+invisible(profils_long[
+  ,
+  proportion := comptage_moyen / sum(comptage_moyen),
+  by = .(`Identifiant du compteur`)
+])
+
+verification_sommes <- profils_long[
+  ,
+  .(somme_proportions = sum(proportion)),
+  by = .(`Identifiant du compteur`)
+]
+
+summary(verification_sommes$somme_proportions)
+```
+Pour chaque compteur, la somme des 48 proportions est égale à 1
+à la précision d'affichage. Les profils normalisés permettent de
+comparer la répartition relative de la fréquentation entre les heures
+de semaine et de week-end.
+
+
+
+## 3.4. Construction de la table de classification
+
+Les proportions sont réorganisées afin d'obtenir une ligne par compteur
+et une variable pour chaque combinaison de type de jour et d'heure.
+
+```{r table-classification}
+profils_larges <- data.table::dcast(
+  profils_long,
+  `Identifiant du compteur` ~ type_jour + heure,
+  value.var = "proportion"
+)
+
+dim(profils_larges)
+sum(is.na(profils_larges))
+```
+La table de classification contient 159 compteurs décrits par
+48 variables de profil horaire, ainsi qu'une colonne d'identifiant.
+Aucune valeur manquante n'est présente dans cette table.
+
+
+## 3.5. Sauvegarde de la table de classification
+
+La table des profils normalisés est enregistrée afin de pouvoir être
+utilisée pour la classification et jointe au rapport.
+
+```{r sauvegarde-profils}
+data.table::fwrite(
+  profils_larges,
+  file = "profils_compteurs_2024.csv"
+)
+
+file.info("profils_compteurs_2024.csv")$size
+```
+La table des profils normalisés a été enregistrée au format CSV.
+Sa taille est d'environ 0,15 Mo, ce qui permet de la joindre au rapport.
+
+
+
+# 4. Statistiques descriptives des profils
+
+## 4.1. Profil horaire moyen selon le type de jour
+
+Nous calculons, pour chaque heure, la moyenne des proportions
+observées parmi les compteurs sélectionnés.
+
+```{r profil-moyen}
+profil_moyen <- profils_long[
+  ,
+  .(proportion_moyenne = mean(proportion)),
+  by = .(type_jour, heure)
+][order(type_jour, heure)]
+
+head(profil_moyen, 6)
+```
+L'aperçu du profil moyen montre des proportions faibles pendant les
+premières heures de la journée. Une représentation des 24 heures
+permettra de comparer l'évolution en semaine et le week-end.
+
+
+
+## 4.2. Visualisation des profils moyens
+
+Le graphique compare les proportions horaires moyennes des compteurs
+pour une journée de semaine et une journée de week-end typiques.
+
+```{r graphique-profils, fig.width=8, fig.height=4.5}
+profil_semaine <- profil_moyen[type_jour == "semaine"]
+profil_weekend <- profil_moyen[type_jour == "week_end"]
+
+plot(
+  0:23, profil_semaine$proportion_moyenne * 100,
+  type = "l", col = "blue", lwd = 2,
+  ylim = c(0, max(profil_moyen$proportion_moyenne) * 100),
+  xlab = "Heure locale",
+  ylab = "Proportion moyenne (%)",
+  main = "Profils horaires moyens"
+)
+
+lines(
+  0:23, profil_weekend$proportion_moyenne * 100,
+  col = "darkorange", lwd = 2
+)
+
+legend(
+  "topright",
+  legend = c("Semaine", "Week-end"),
+  col = c("blue", "darkorange"),
+  lwd = 2
+)
+```
+Le profil moyen de semaine présente deux pics marqués autour de 8 h
+et de 18 h. Le profil de week-end augmente plus progressivement et
+reste relativement élevé durant l'après-midi. Les proportions
+moyennes sont faibles pendant la nuit. Ces profils décrivent la
+répartition moyenne des comptages, sans permettre d'identifier le
+motif des déplacements.
+
+
+
+## 4.3. Statistiques descriptives des variables horaires
+
+Pour chaque variable de profil, nous calculons le minimum, la médiane,
+la moyenne, l'écart-type et le maximum parmi les compteurs.
+
+```{r statistiques-variables}
+variables_profil <- profils_larges[
+  ,
+  -"Identifiant du compteur",
+  with = FALSE
+]
+
+statistiques_variables <- data.frame(
+  variable = names(variables_profil),
+  minimum = sapply(variables_profil, min),
+  mediane = sapply(variables_profil, median),
+  moyenne = sapply(variables_profil, mean),
+  ecart_type = sapply(variables_profil, sd),
+  maximum = sapply(variables_profil, max),
+  row.names = NULL
+)
+
+head(statistiques_variables, 6)
+```
+Les proportions horaires varient selon les compteurs. Par exemple, pour
+minuit en semaine, la proportion médiane est d'environ 0,83 %, tandis
+que les valeurs observées s'étendent d'environ 0,13 % à 2,86 %. Cette
+variabilité indique que les compteurs ne présentent pas tous la même
+répartition horaire de fréquentation.
+
+
+
+# 5. Classification ascendante hiérarchique
+
+## 5.1. Distance et méthode de Ward
+
+La classification est réalisée à partir des 48 proportions horaires.
+Une distance euclidienne est calculée entre les profils, puis la
+méthode de Ward est utilisée pour construire la hiérarchie.
+
+```{r cah-ward}
+matrice_profils <- as.matrix(variables_profil)
+
+distances <- dist(matrice_profils, method = "euclidean")
+
+cah <- hclust(distances, method = "ward.D2")
+
+plot(
+  cah,
+  labels = FALSE,
+  main = "Classification hiérarchique des compteurs",
+  xlab = "Compteurs",
+  sub = "",
+  ylab = "Hauteur de fusion"
+)
+```
+Le dendrogramme représente les regroupements successifs des compteurs
+selon la similarité de leurs profils horaires. La dernière fusion réunit
+deux grandes branches à une hauteur d'environ 0,69. Nous examinons
+d'abord une partition en deux groupes, puis nous comparerons d'autres
+nombres de groupes avant de retenir une classification.
+
+
+
+## 5.2. Première partition en deux groupes
+
+Nous commençons par découper le dendrogramme en deux groupes afin
+d'examiner le nombre de compteurs dans chaque groupe.
+
+```{r partition-deux-groupes}
+groupes_2 <- cutree(cah, k = 2)
+
+table(groupes_2)
+```
+La partition en deux groupes répartit les 159 compteurs en deux
+classes de 72 et 87 compteurs. Les deux groupes ont des effectifs
+relativement proches. Cette première partition permet d'examiner
+la structure générale des profils, mais ne suffit pas à déterminer
+le nombre de groupes le plus pertinent.
+
+
+## 5.3. Comparaison du nombre de groupes
+
+Nous comparons plusieurs partitions de la classification hiérarchique
+à l'aide du score de silhouette moyen. Cette mesure évalue la proximité
+des compteurs au sein de leur groupe et leur séparation des autres
+groupes.
+
+```{r comparaison-nombre-groupes}
+nombre_groupes <- 2:6
+
+silhouettes_moyennes <- sapply(nombre_groupes, function(k) {
+  groupes <- cutree(cah, k = k)
+  silhouette <- cluster::silhouette(groupes, distances)
+  mean(silhouette[, "sil_width"])
+})
+
+comparaison_groupes <- data.frame(
+  nombre_groupes = nombre_groupes,
+  silhouette_moyenne = silhouettes_moyennes
+)
+
+comparaison_groupes
+```
+Parmi les partitions examinées, celle en deux groupes présente la
+silhouette moyenne la plus élevée, avec une valeur de 0,312. Ce score
+reste modéré, ce qui suggère une séparation imparfaite des profils.
+Nous retenons donc deux groupes pour la suite, tout en gardant cette
+limite à l'esprit.
+
+
+
+
+
+### 5.3.1. Inertie selon le nombre de groupes
+
+Nous examinons l'inertie intra-classe pour plusieurs partitions de
+la CAH. Elle mesure la dispersion des profils autour du centre de
+leur groupe.
+
+```{r inertie-nombre-groupes}
+calcul_inertie <- function(k) {
+  groupes <- cutree(cah, k = k)
+
+  inerties_groupes <- sapply(unique(groupes), function(g) {
+    profils <- matrice_profils[groupes == g, , drop = FALSE]
+    centre <- colMeans(profils)
+    ecarts <- sweep(profils, 2, centre, "-")
+
+    sum(ecarts^2)
+  })
+
+  sum(inerties_groupes)
+}
+
+comparaison_inertie <- data.frame(
+  nombre_groupes = 1:6,
+  inertie_intra = sapply(1:6, calcul_inertie)
+)
+
+comparaison_inertie
+```
+La part d'inertie entre les groupes représente environ 38,02 % de
+l'inertie totale pour deux classes, 48,96 % pour trois classes et
+56,92 % pour quatre classes. La silhouette moyenne est de 0,312 pour
+deux groupes, contre 0,297 pour trois groupes.
+
+Nous retenons deux groupes pour leur silhouette légèrement supérieure,
+leurs effectifs relativement proches et la lisibilité de leurs profils.
+D'autres partitions restent toutefois envisageables.
+
+
+
+### 5.3.2. Examen d'une partition en trois groupes
+
+Nous examinons les effectifs de la partition en trois groupes et la
+proportion moyenne à 8 h en semaine du plus petit groupe.
+
+```{r partition-trois-groupes}
+groupes_trois <- cutree(cah, k = 3)
+
+effectifs_trois <- table(groupes_trois)
+effectifs_trois
+
+petit_groupe <- as.integer(
+  names(effectifs_trois)[which.min(effectifs_trois)]
+)
+
+proportion_08_petit <- 100 * mean(
+  profils_larges[["semaine_08"]][groupes_trois == petit_groupe]
+)
+
+proportion_08_petit
+```
+
+La partition en trois groupes comprend 66, 87 et 6 compteurs. Pour le
+plus petit groupe, la proportion normalisée moyenne à 8 h en semaine
+est d'environ 17,66 %. Cette partition fournit un niveau de détail
+supplémentaire, mais sa silhouette moyenne globale est légèrement plus
+faible que celle de la partition en deux groupes : 0,297 contre 0,312.
+Le petit groupe doit être interprété avec prudence.
+
+
+
+
+## 5.4. Attribution des groupes aux compteurs
+
+Nous attribuons à chaque compteur le groupe obtenu par la partition
+en deux classes. Nous vérifions ensuite les effectifs de ces classes.
+
+```{r attribution-groupes}
+classification_compteurs <- data.table::data.table(
+  `Identifiant du compteur` = profils_larges[["Identifiant du compteur"]],
+  groupe = groupes_2
+)
+
+table(classification_compteurs$groupe)
+
+head(classification_compteurs)
+```
+Chaque compteur est associé à l'un des deux groupes obtenus par la
+classification. La table créée permet maintenant de comparer les
+profils horaires des deux groupes.
+
+
+
+
+## 5.5. Profils horaires moyens des groupes
+
+Pour caractériser les groupes, nous calculons la moyenne des proportions
+horaires des compteurs appartenant à chaque groupe, séparément pour les
+jours de semaine et les week-ends.
+
+```{r profils-moyens-groupes}
+profils_avec_groupes <- merge(
+  profils_long,
+  classification_compteurs,
+  by = "Identifiant du compteur"
+)
+
+profils_groupes <- profils_avec_groupes[
+  ,
+  .(proportion_moyenne = mean(proportion)),
+  by = .(groupe, type_jour, heure)
+][order(groupe, type_jour, heure)]
+
+head(profils_groupes)
+```
+Le tableau présente, pour chaque groupe, la proportion moyenne
+associée à chaque heure et à chaque type de jour. Par exemple, à
+minuit en semaine, cette proportion est d'environ 0,64 % pour le
+groupe 1. Une représentation graphique permet de comparer l'ensemble
+des profils.
+
+
+
+
+## 5.6. Visualisation des profils par groupe
+
+Nous représentons les profils moyens des deux groupes afin de comparer
+leur répartition horaire en semaine et le week-end.
+
+```{r graphique-profils-groupes, fig.width=8, fig.height=5}
+couleurs <- c("blue", "darkorange")
+types_jours <- c("semaine", "week_end")
+
+plot(
+  NA,
+  xlim = c(0, 23),
+  ylim = c(0, max(profils_groupes$proportion_moyenne) * 100),
+  xlab = "Heure locale",
+  ylab = "Proportion moyenne (%)",
+  main = "Profils horaires moyens par groupe"
+)
+
+for (g in 1:2) {
+  for (j in seq_along(types_jours)) {
+    profil <- profils_groupes[
+      groupe == g & type_jour == types_jours[j]
+    ][order(heure)]
+
+    lines(
+      as.integer(profil$heure),
+      profil$proportion_moyenne * 100,
+      col = couleurs[g],
+      lty = j,
+      lwd = 2
+    )
+  }
+}
+
+legend(
+  "topright",
+  legend = c(
+    "Groupe 1 - semaine",
+    "Groupe 1 - week-end",
+    "Groupe 2 - semaine",
+    "Groupe 2 - week-end"
+  ),
+  col = c(couleurs[1], couleurs[1], couleurs[2], couleurs[2]),
+  lty = c(1, 2, 1, 2),
+  lwd = 2,
+  cex = 0.8
+)
+```
+en semaine, le groupe 1 présente un pic matinal marqué autour de 8 h,
+tandis que le groupe 2 présente un pic plus élevé autour de 18 h.
+Le week-end, les profils des deux groupes sont plus proches et leur
+évolution est plus progressive. Ces différences concernent la
+répartition relative des comptages, car les profils ont été normalisés.
+
+
+
+## 5.7. Heures de pic par groupe
+
+Nous identifions, pour chaque groupe et chaque type de jour, l'heure
+dont la proportion moyenne est la plus élevée.
+
+```{r pics-profils-groupes}
+pics_groupes <- profils_groupes[
+  ,
+  .SD[which.max(proportion_moyenne)],
+  by = .(groupe, type_jour)
+]
+
+pics_groupes
+```
+En semaine, la proportion moyenne maximale est observée à 8 h pour
+le groupe 1 (9,49 %) et à 18 h pour le groupe 2 (7,04 %). Le week-end,
+les maxima sont observés à 16 h pour le groupe 1 (2,95 %) et à 18 h
+pour le groupe 2 (3,23 %). Les profils présentent donc des pics
+horaires différents selon le groupe et le type de jour.
+
+
+
+
+# 6. Analyse en composantes principales
+
+## 6.1. Calcul de l'ACP
+
+Nous réalisons une analyse en composantes principales sur les
+48 proportions horaires. Elle permet de résumer les différences
+entre les profils et de visualiser les groupes obtenus par la CAH.
+
+Les variables sont centrées, mais ne sont pas réduites, afin de
+conserver la pondération utilisée pour la classification.
+
+```{r calcul-acp}
+acp <- prcomp(
+  matrice_profils,
+  center = TRUE,
+  scale. = FALSE
+)
+
+variance_expliquee <- acp$sdev^2 / sum(acp$sdev^2)
+
+resume_acp <- data.frame(
+  axe = seq_along(variance_expliquee),
+  variance_pourcent = 100 * variance_expliquee,
+  variance_cumulee_pourcent = 100 * cumsum(variance_expliquee)
+)
+
+head(resume_acp)
+```
+Le premier axe de l'ACP explique 61,23 % de la variabilité des
+profils et le deuxième en explique 20,34 %. Ensemble, les deux
+premiers axes résument 81,57 % de la variabilité. Ils permettent
+donc de représenter les compteurs sur un plan en conservant une
+grande partie de l'information.
+
+
+
+
+
+## 6.2. Représentation des groupes sur le plan de l'ACP
+
+Nous projetons les compteurs sur les deux premiers axes de l'ACP.
+Les couleurs indiquent les groupes obtenus précédemment par la CAH.
+
+```{r graphique-acp-groupes}
+couleurs_groupes <- c("blue", "darkorange")
+
+plot(
+  acp$x[, 1],
+  acp$x[, 2],
+  col = couleurs_groupes[groupes_2],
+  pch = 19,
+  xlab = sprintf("Axe 1 (%.2f %%)", 100 * variance_expliquee[1]),
+  ylab = sprintf("Axe 2 (%.2f %%)", 100 * variance_expliquee[2]),
+  main = "Compteurs sur le plan de l'ACP"
+)
+
+legend(
+  "topright",
+  legend = c("Groupe 1", "Groupe 2"),
+  col = couleurs_groupes,
+  pch = 19
+)
+```
+
+Sur le plan des deux premiers axes de l'ACP, les compteurs des deux
+groupes se distinguent principalement selon le premier axe. Le groupe 1
+se situe majoritairement à gauche et le groupe 2 à droite. Certains
+compteurs restent toutefois proches de la frontière entre les groupes.
+Cette représentation résume 81,57 % de la variabilité des profils ;
+elle ne montre donc pas toutes leurs différences.
+
+
+
+
+
+# 7. Caractérisation complémentaire des groupes
+
+## 7.1. Volume moyen des compteurs par groupe
+
+Les groupes ont été construits à partir de profils normalisés.
+Nous examinons maintenant le comptage moyen horaire des compteurs
+de chaque groupe afin de décrire leur volume de fréquentation.
+
+```{r volume-par-groupe}
+volume_compteurs <- donnees_selectionnees[
+  ,
+  .(
+    comptage_moyen_horaire = mean(
+      `Comptage horaire`,
+      na.rm = TRUE
+    )
+  ),
+  by = .(`Identifiant du compteur`)
+]
+
+volumes_groupes <- merge(
+  classification_compteurs,
+  volume_compteurs,
+  by = "Identifiant du compteur"
+)
+
+resume_volumes_groupes <- volumes_groupes[
+  ,
+  .(
+    nombre_compteurs = .N,
+    moyenne = mean(comptage_moyen_horaire),
+    mediane = median(comptage_moyen_horaire),
+    minimum = min(comptage_moyen_horaire),
+    maximum = max(comptage_moyen_horaire)
+  ),
+  by = groupe
+][order(groupe)]
+
+resume_volumes_groupes
+```
+Le comptage moyen horaire par compteur est de 49,04 pour le groupe 1
+et de 52,58 pour le groupe 2. Les médianes sont respectivement de
+47,68 et 33,74. Dans le groupe 2, l'écart entre la moyenne et la
+médiane suggère que certains compteurs à volume élevé peuvent
+influencer la moyenne. Ces volumes décrivent les groupes, mais n'ont
+pas été utilisés pour construire la classification.
+
+
+
+
+
+## 7.2. Compteurs représentatifs et profils éloignés
+
+Pour chaque groupe, nous calculons la distance euclidienne entre
+chaque profil et le profil moyen du groupe. Nous identifions ensuite
+le compteur le plus proche et le compteur le plus éloigné de ce centre.
+
+```{r compteurs-representatifs}
+distance_centre <- numeric(nrow(matrice_profils))
+
+for (g in sort(unique(groupes_2))) {
+  indices <- which(groupes_2 == g)
+
+  profils_groupe <- matrice_profils[indices, , drop = FALSE]
+  centre_groupe <- colMeans(profils_groupe)
+
+  differences <- sweep(profils_groupe, 2, centre_groupe, "-")
+
+  distance_centre[indices] <- sqrt(rowSums(differences^2))
+}
+
+distances_compteurs <- data.table::data.table(
+  `Identifiant du compteur` = profils_larges[["Identifiant du compteur"]],
+  groupe = groupes_2,
+  distance_centre = distance_centre
+)
+
+exemples_groupes <- distances_compteurs[
+  ,
+  .(
+    position = c("Plus proche", "Plus éloigné"),
+    `Identifiant du compteur` = `Identifiant du compteur`[
+      c(which.min(distance_centre), which.max(distance_centre))
+    ],
+    distance_centre = distance_centre[
+      c(which.min(distance_centre), which.max(distance_centre))
+    ]
+  ),
+  by = groupe
+]
+
+exemples_groupes
+```
+Dans le groupe 1, le compteur 100056332-101056332 est le plus proche
+du profil moyen, tandis que le compteur 300037174-353406823 en est le
+plus éloigné. Dans le groupe 2, ces compteurs sont respectivement
+300030838-353360367 et 100057329-103057329.
+
+Ces distances concernent les 48 proportions horaires. Un profil
+éloigné du centre n'indique pas nécessairement une erreur : il peut
+simplement présenter une répartition horaire particulière.
+
+
+
+
+## 7.3. Répartition des classes par site
+
+Nous examinons les sites qui possèdent plusieurs identifiants de
+compteurs parmi ceux retenus pour l'analyse.
+
+```{r classes-par-site}
+sites_classes <- data.table::copy(classification_compteurs)
+
+invisible(sites_classes[
+  ,
+  site := sub("-.*", "", `Identifiant du compteur`)
+])
+
+resume_sites <- sites_classes[
+  ,
+  .(
+    nombre_identifiants = .N,
+    nombre_groupes = data.table::uniqueN(groupe)
+  ),
+  by = site
+][nombre_identifiants > 1]
+
+table(
+  identifiants_par_site = resume_sites$nombre_identifiants,
+  groupes_par_site = resume_sites$nombre_groupes
+)
+```
+
+Parmi les 32 sites comportant plusieurs identifiants sélectionnés, 28
+présentent des identifiants dans les deux classes et 4 dans une seule
+classe. Ce résultat est descriptif : il ne permet pas, à lui seul,
+d'établir que les classes correspondent à des sens de circulation
+opposés. Les profils associés à un même site peuvent par ailleurs être
+liés.
+
+
+
+
+
+# 8. Comparaison avec les k-means
+
+## 8.1. Application et comparaison des partitions
+
+Nous appliquons la méthode des k-means aux mêmes profils normalisés
+que ceux utilisés pour la CAH. Nous demandons deux groupes afin de
+comparer les deux partitions.
+
+```{r comparaison-kmeans}
+set.seed(123)
+
+kmeans_profils <- kmeans(
+  matrice_profils,
+  centers = 2,
+  nstart = 25
+)
+
+comparaison_partitions <- table(
+  CAH = groupes_2,
+  Kmeans = kmeans_profils$cluster
+)
+
+addmargins(comparaison_partitions)
+```
+Les deux partitions présentent une forte concordance : 151 compteurs
+sur 159, soit 94,97 %, sont affectés à des groupes correspondants.
+Les huit autres compteurs appartiennent au groupe 1 selon la CAH et
+au groupe 2 selon les k-means. Les deux méthodes produisent donc des
+regroupements proches, sans être identiques.
+
+
+
+
+## 8.2. Comparaison des silhouettes
+
+Nous comparons les silhouettes moyennes des deux partitions en
+utilisant les mêmes distances euclidiennes entre les profils.
+
+```{r silhouettes-cah-kmeans}
+silhouette_cah <- cluster::silhouette(
+  groupes_2,
+  distances
+)
+
+silhouette_kmeans <- cluster::silhouette(
+  kmeans_profils$cluster,
+  distances
+)
+
+comparaison_silhouettes <- data.frame(
+  methode = c("CAH de Ward", "K-means"),
+  silhouette_moyenne = c(
+    mean(silhouette_cah[, "sil_width"]),
+    mean(silhouette_kmeans[, "sil_width"])
+  )
+)
+
+comparaison_silhouettes
+```
+La silhouette moyenne est de 0,312 pour la CAH de Ward et de 0,322
+pour les k-means. Les k-means obtiennent un score légèrement plus
+élevé, mais les deux valeurs restent proches et suggèrent une
+séparation imparfaite des groupes. Cette comparaison complète celle
+des partitions, qui présentent une concordance de 94,97 %.
+
+
+
+
+## 8.3. Comparaison des profils moyens
+
+Pour chaque groupe correspondant et chaque type de jour, nous
+comparons les 24 proportions horaires moyennes obtenues par les deux
+méthodes. Les écarts sont exprimés en points de pourcentage.
+
+```{r comparaison-profils-methodes}
+classification_kmeans <- data.table::data.table(
+  `Identifiant du compteur` = profils_larges[["Identifiant du compteur"]],
+  groupe = kmeans_profils$cluster
+)
+
+profils_kmeans <- merge(
+  profils_long,
+  classification_kmeans,
+  by = "Identifiant du compteur"
+)
+
+profils_moyens_kmeans <- profils_kmeans[
+  ,
+  .(proportion_moyenne = mean(proportion)),
+  by = .(groupe, type_jour, heure)
+]
+
+profils_comparaison <- merge(
+  profils_groupes,
+  profils_moyens_kmeans,
+  by = c("groupe", "type_jour", "heure"),
+  suffixes = c("_cah", "_kmeans")
+)
+
+ecarts_profils <- profils_comparaison[
+  ,
+  .(
+    ecart_moyen_points = 100 * mean(
+      abs(proportion_moyenne_cah - proportion_moyenne_kmeans)
+    ),
+    ecart_max_points = 100 * max(
+      abs(proportion_moyenne_cah - proportion_moyenne_kmeans)
+    )
+  ),
+  by = .(groupe, type_jour)
+][order(groupe, type_jour)]
+
+ecarts_profils
+```
+Les écarts moyens entre les profils des deux méthodes varient de
+0,016 à 0,062 point de pourcentage selon le groupe et le type de jour.
+L'écart maximal le plus élevé est de 0,386 point pour le groupe 1 en
+semaine. Les deux partitions produisent donc des profils moyens
+proches, même si leurs affectations ne sont pas identiques.
+
+
+
+# 9. Sensibilité à la standardisation
+
+Nous examinons l'influence de la standardisation des variables sur
+la classification. Nous appliquons à nouveau la CAH de Ward avec deux
+groupes, puis nous comparons les résultats à la partition initiale.
+
+```{r sensibilite-standardisation}
+ecarts_types_variables <- apply(matrice_profils, 2, sd)
+
+if (any(!is.finite(ecarts_types_variables) |
+        ecarts_types_variables == 0)) {
+  stop("Une variable a un écart-type nul ou non fini.")
+}
+
+matrice_standardisee <- scale(
+  matrice_profils,
+  center = TRUE,
+  scale = TRUE
+)
+
+distances_standardisees <- dist(
+  matrice_standardisee,
+  method = "euclidean"
+)
+
+cah_standardisee <- hclust(
+  distances_standardisees,
+  method = "ward.D2"
+)
+
+groupes_standardises <- cutree(cah_standardisee, k = 2)
+
+tableau_robustesse <- table(
+  CAH_initiale = groupes_2,
+  CAH_standardisee = groupes_standardises
+)
+
+addmargins(tableau_robustesse)
+```
+Après mise en correspondance des groupes, 111 compteurs sur 159,
+soit 69,81 %, appartiennent à des groupes correspondants dans les
+deux classifications. Les 48 autres changent de groupe. La partition
+est donc sensible à la standardisation des variables, qui modifie le
+poids des différentes heures dans le calcul des distances.
+
+Ce résultat ne signifie pas que l'une des deux partitions est
+nécessairement incorrecte. Nous conservons la CAH non standardisée
+comme analyse principale et présentons la standardisation comme une
+analyse complémentaire.
+
+
+
+
+# 10. Discussion et limites
+
+La CAH met en évidence deux groupes de 72 et 87 compteurs. Le premier
+présente un pic relatif marqué à 8 h en semaine, tandis que le second
+présente son maximum en semaine à 18 h. Ces résultats décrivent la
+répartition horaire des comptages, mais ne permettent pas d'identifier
+le motif des déplacements.
+
+La comparaison avec les k-means donne des partitions proches :
+94,97 % des compteurs appartiennent à des groupes correspondants.
+Cependant, la standardisation des variables modifie l'affectation de
+48 compteurs sur 159. La classification dépend donc en partie du poids
+accordé aux différentes heures.
+
+L'étude porte sur les compteurs sélectionnés en 2024 selon les critères
+de couverture et d'activité définis précédemment. Les profils moyens
+annuels peuvent masquer des variations saisonnières ou des événements
+particuliers. Enfin, les comptages nuls peuvent avoir plusieurs
+explications et ne permettent pas, à eux seuls, de conclure à une panne.
+
+Certains compteurs conservés présentent une proportion élevée de
+comptages nuls. De plus, plusieurs identifiants peuvent appartenir à
+un même site ; leurs profils ne représentent donc pas nécessairement
+des observations indépendantes.
+
+
+
+
+# 11. Conclusion
+
+Cette étude a permis d'identifier deux groupes de compteurs cyclables
+parisiens à partir de leurs profils horaires en semaine et le week-end.
+La classification hiérarchique de Ward, appliquée aux 48 proportions
+normalisées, a réparti les 159 compteurs en groupes de 72 et 87.
+
+Les profils se distinguent notamment par leur pic relatif en semaine :
+à 8 h pour le premier groupe et à 18 h pour le second. Ces résultats
+doivent toutefois être interprétés en tenant compte de la sensibilité
+de la classification à la standardisation et des limites des données.
+Une analyse complémentaire pourrait examiner les variations saisonnières
+de ces profils.
